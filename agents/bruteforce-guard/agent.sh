@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: bruteforce-guard
-# wcp-agent-version: 2.0.1
+# wcp-agent-version: 2.1.0
 # wcp-agent-description: Fail2Ban-style brute-force protection for wp-login and general Caddy abuse. Bans in the ingress Caddy (a `remote_ip` block every route imports) instead of iptables, since containerized (Docker bridge + published-port) traffic is NAT'd through DOCKER-USER/FORWARD, not INPUT, so classic fail2ban bans never actually apply. The ban list is applied by the Operations Engine (`ingress.applyBans`), never by editing route files.
 #
 # Run modes:
@@ -31,7 +31,7 @@ APPLY_ONLY=0
 export APPLY_ONLY
 
 python3 - << 'PYEOF'
-import glob, json, os, re, sys, time, uuid
+import glob, json, os, re, subprocess, sys, time, uuid
 
 WCP_DIR        = os.environ.get("WCP_DIR", "/root/.wcp")
 LOG_GLOB       = os.environ["LOG_GLOB"]
@@ -53,6 +53,9 @@ EVENTS_FILE  = os.path.join(WCP_DIR, "bruteforce-events.jsonl")
 APPLIED_FILE = os.path.join(WCP_DIR, "bruteforce-applied.txt")
 REQUEST_FILE = os.path.join(WCP_DIR, "bruteforce-apply-request.json")
 NOTIFY_FILE  = os.path.join(WCP_DIR, "notify.conf")
+# Written by `ops-engine agent configure` (0600, KEY=VALUE, holds the channel addresses).
+# Until it exists the channels still come from the shared notify.conf.
+AGENT_CONF   = os.path.join(WCP_DIR, "agents", "bruteforce-guard.conf")
 
 sys.path.insert(0, os.path.join(WCP_DIR, "agents"))
 from wcp_agent_lib import log_entry as _log_entry, notify as _notify, read_json, run_argv, write_json
@@ -148,6 +151,61 @@ bans = read_bans()
 banned_ip_set = {b["ip"] for b in bans}
 
 
+# The library is frozen, so the own-file reading lives here. A missing file means "not migrated
+# yet" (notify.conf is used); a file that exists but cannot be read, or is readable by others,
+# means "no channels". The address goes to curl on stdin, never as an argument.
+def read_agent_conf(path):
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {}
+    if st.st_mode & 0o077:
+        return {}
+    values = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                if line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.rstrip("\n").partition("=")
+                values[key] = value
+    except OSError:
+        return {}
+    return values
+
+
+def channels_from_conf(values):
+    channels = []
+    for n in sorted({m.group(1) for k in values for m in [re.fullmatch(r"CHANNEL_(\d+)_URL", k)] if m}, key=int):
+        url = values.get("CHANNEL_%s_URL" % n, "")
+        if not re.fullmatch(r'https?://[^\s"\\]+', url):
+            continue
+        on = values.get("CHANNEL_%s_ON" % n, "").split(",")
+        channels.append((values.get("CHANNEL_%s_TYPE" % n, "webhook"), url, "failure" in on))
+    return channels
+
+
+def send_to_channels(channels, args):
+    for kind, url, on_failure in channels:
+        if not (args["is_failure"] and on_failure):
+            continue
+        if kind == "slack":
+            body = json.dumps({"text": args["summary_text"], "username": args["username"]})
+        elif kind == "discord":
+            body = json.dumps({"content": args["summary_text"]})
+        else:
+            body = json.dumps(args["event_payload"])
+        try:
+            subprocess.run(
+                ["curl", "-sS", "-f", "-o", "/dev/null", "-m", "10", "-X", "POST",
+                 "-H", "Content-Type: application/json", "-d", body, "-K", "-"],
+                input='url = "%s"\n' % url, capture_output=True, text=True, timeout=30)
+        except Exception:
+            pass
+
+
 def ban_ip(ip, jail, banmin, hits):
     if ip in banned_ip_set:
         return
@@ -156,14 +214,18 @@ def ban_ip(ip, jail, banmin, hits):
     banned_ip_set.add(ip)
     write_bans(bans)
     log_event({"ts": now, "action": "ban", "ip": ip, "jail": jail, "hits": hits})
-    _notify(
-        NOTIFY_FILE,
+    args = dict(
         is_failure=True,
         is_success=False,
         summary_text=f"Banned {ip} ({jail} jail, {hits} hits)",
         event_payload={"event": "bruteforce_ban", "ts": now, "ip": ip, "jail": jail, "hits": hits},
         username="OrbDen Bruteforce Guard",
     )
+    conf = read_agent_conf(AGENT_CONF)
+    if conf is None:
+        _notify(NOTIFY_FILE, **args)
+    else:
+        send_to_channels(channels_from_conf(conf), args)
 
 
 if not APPLY_ONLY:
