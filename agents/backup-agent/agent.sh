@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: backup-agent
-# wcp-agent-version: 1.2.0
+# wcp-agent-version: 1.4.0
 # wcp-agent-description: DB + file backups to S3/B2/R2 with Slack/Discord/webhook notifications
 
 set -euo pipefail
@@ -10,7 +10,7 @@ export WCP_DIR
 trap 'ec=$?; mkdir -p "$WCP_DIR/agents"; echo "{\"ts\":$(date +%s),\"exit_code\":$ec}" > "$WCP_DIR/agents/backup-agent.heartbeat"' EXIT
 
 python3 - "$@" << 'PYEOF'
-import argparse, fcntl, gzip, hashlib, json, os, re, shutil, sys, time, uuid
+import argparse, fcntl, functools, gzip, hashlib, json, os, re, shutil, sys, time, uuid
 
 SAFE_DB_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -19,10 +19,13 @@ BACKUP_DIR = os.path.join(WCP_DIR, "backups")
 LOG_FILE   = os.path.join(WCP_DIR, "logs", "backup-agent.log")
 CONF_FILE  = os.path.join(WCP_DIR, "backup.conf")
 NOTIFY_FILE = os.path.join(WCP_DIR, "notify.conf")
+# Written by `ops-engine agent configure` (0600, KEY=VALUE, holds the channel addresses).
+# Until it exists the channels still come from the shared notify.conf.
+AGENT_CONF = os.path.join(WCP_DIR, "agents", "backup-agent.conf")
 RCLONE_CONF = os.path.join(WCP_DIR, "rclone.conf")
 
 sys.path.insert(0, os.path.join(WCP_DIR, "agents"))
-from wcp_agent_lib import log_entry as _log_entry, notify as _notify, run, run_argv, database_dump_command, sql_digest
+from wcp_agent_lib import make_logger, notify as _notify, notify_channels as _notify_channels, read_agent_conf, channels_from_conf, run_cmd as _run_cmd, shell_quote, database_dump_command, sql_digest, compose_service_container
 
 os.makedirs(BACKUP_DIR, exist_ok=True)
 parser = argparse.ArgumentParser()
@@ -36,34 +39,8 @@ except BlockingIOError:
     sys.exit("Another backup is running; retry after it completes")
 
 
-def sh_esc(s):
-    return "'" + str(s).replace("'", "'\\''") + "'"
-
-
-def compose_service_container(service, running=True):
-    """Id of the container of `service` in the managed Compose project, or ""
-    when there is none; with running=False a stopped container counts too.
-    Raises when Docker cannot be asked: an unreadable answer is not "no
-    container"."""
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", service):
-        raise ValueError("Invalid Compose service name")
-    argv = ["docker", "ps", "-q"] + ([] if running else ["-a"]) + [
-        "--filter", "label=com.docker.compose.project=wcp",
-        "--filter", f"label=com.docker.compose.service={service}",
-    ]
-    result = run_argv(argv)
-    if result.returncode != 0:
-        raise RuntimeError("Could not list the Compose containers")
-    ids = result.stdout.split()
-    return ids[0] if ids else ""
-
-
-def run_cmd(cmd, timeout=3600):
-    return run("bash -o pipefail -c " + sh_esc(cmd), timeout=timeout)
-
-
-def log_entry(entry):
-    _log_entry(LOG_FILE, entry)
+run_cmd = functools.partial(_run_cmd, timeout=3600, pipefail=True)
+log_entry = make_logger(LOG_FILE)
 
 
 try:
@@ -140,7 +117,7 @@ for job in jobs:
                         manifest["lines"].append({"line": line, "state": "absent"})
                         continue
                     r = run_cmd(
-                        f"docker exec -e PGPASSWORD={sh_esc(line_password)} {sh_esc(line_container)} psql -U postgres -At "
+                        f"docker exec -e PGPASSWORD={shell_quote(line_password)} {shell_quote(line_container)} psql -U postgres -At "
                         f"-c 'SELECT datname FROM pg_database WHERE datistemplate = false'"
                     )
                     if r.returncode != 0:
@@ -158,14 +135,14 @@ for job in jobs:
             elif database == "*":
                 if db_type == "mariadb":
                     r = run_cmd(
-                        f"docker exec {sh_esc(container)} mariadb -uroot -p{sh_esc(password)} "
+                        f"docker exec {shell_quote(container)} mariadb -uroot -p{shell_quote(password)} "
                         f"-N -e 'SHOW DATABASES'"
                     )
                     skip = {"information_schema", "performance_schema", "mysql", "sys"}
                     dbs = [d.strip() for d in r.stdout.splitlines() if d.strip() and d.strip() not in skip]
                 else:
                     r = run_cmd(
-                        f"docker exec -e PGPASSWORD={sh_esc(password)} {sh_esc(container)} psql -U postgres -At "
+                        f"docker exec -e PGPASSWORD={shell_quote(password)} {shell_quote(container)} psql -U postgres -At "
                         f"-c 'SELECT datname FROM pg_database WHERE datistemplate = false'"
                     )
                     dbs = [d.strip() for d in r.stdout.splitlines() if d.strip()]
@@ -201,13 +178,13 @@ for job in jobs:
                 fname  = f"{db}_{line}_{ts_str}.sql.gz" if line and seen[db] > 1 else f"{db}_{ts_str}.sql.gz"
                 fpath  = os.path.join(payload_dir, fname)
 
-                cmd = database_dump_command(db_type, db_container, db_password, db) + f" | gzip > {sh_esc(fpath)}"
+                cmd = database_dump_command(db_type, db_container, db_password, db) + f" | gzip > {shell_quote(fpath)}"
 
                 r = run_cmd(cmd)
                 if r.returncode != 0:
                     raise RuntimeError(f"Dump failed for {db}: {r.stderr.strip()[:300]}")
 
-                r = run_cmd(f"gzip -t {sh_esc(fpath)}")
+                r = run_cmd(f"gzip -t {shell_quote(fpath)}")
                 if r.returncode != 0:
                     raise RuntimeError(f"Integrity check failed for {fname}")
 
@@ -227,11 +204,11 @@ for job in jobs:
         elif job_type == "files":
             src_path = job.get("path", "")
             excludes = job.get("exclude", [])
-            exclude_args = " ".join(f"--exclude {sh_esc(e)}" for e in excludes)
+            exclude_args = " ".join(f"--exclude {shell_quote(e)}" for e in excludes)
             if not os.path.isdir(src_path):
                 raise RuntimeError("Backup source directory does not exist")
             # ponytail: full snapshots require local disk equal to source size; add incremental storage only when capacity requires it.
-            r = run_cmd(f"rclone --config {sh_esc(RCLONE_CONF)} copy {sh_esc(src_path)} {sh_esc(payload_dir)} {exclude_args}")
+            r = run_cmd(f"rclone --config {shell_quote(RCLONE_CONF)} copy {shell_quote(src_path)} {shell_quote(payload_dir)} {exclude_args}")
             if r.returncode != 0:
                 raise RuntimeError("File snapshot failed")
         else:
@@ -239,7 +216,7 @@ for job in jobs:
 
         # Publish the completion marker only after a full content comparison.
         for action in ("copy", "check --download"):
-            r = run_cmd(f"rclone --config {sh_esc(RCLONE_CONF)} {action} {sh_esc(payload_dir)} {sh_esc(remote_snapshot + '/data')}")
+            r = run_cmd(f"rclone --config {shell_quote(RCLONE_CONF)} {action} {shell_quote(payload_dir)} {shell_quote(remote_snapshot + '/data')}")
             if r.returncode != 0:
                 raise RuntimeError("Snapshot upload/verification failed")
         manifest["files"] = {}
@@ -254,14 +231,14 @@ for job in jobs:
         marker = os.path.join(staging, "manifest.json")
         with open(marker, "w") as f:
             json.dump(manifest, f)
-        r = run_cmd(f"rclone --config {sh_esc(RCLONE_CONF)} copyto {sh_esc(marker)} {sh_esc(remote_snapshot + '/manifest.json')}")
+        r = run_cmd(f"rclone --config {shell_quote(RCLONE_CONF)} copyto {shell_quote(marker)} {shell_quote(remote_snapshot + '/manifest.json')}")
         if r.returncode != 0:
             raise RuntimeError("Snapshot publication failed")
         os.rename(staging, os.path.join(job_dir, generation))
 
         # Retention is bounded to completed generations of this job, never file mtimes.
         if remote_ret > 0:
-            r = run_cmd(f"rclone --config {sh_esc(RCLONE_CONF)} lsf --dirs-only {sh_esc(remote_root)}")
+            r = run_cmd(f"rclone --config {shell_quote(RCLONE_CONF)} lsf --dirs-only {shell_quote(remote_root)}")
             if r.returncode != 0:
                 raise RuntimeError("Snapshot retention listing failed")
             candidates = []
@@ -272,7 +249,7 @@ for job in jobs:
                 if int(name.split("-")[0]) / 1_000_000_000 >= start_ts - remote_ret * 86400:
                     continue
                 target = remote_root + "/" + name
-                old = run_cmd(f"rclone --config {sh_esc(RCLONE_CONF)} cat {sh_esc(target + '/manifest.json')}")
+                old = run_cmd(f"rclone --config {shell_quote(RCLONE_CONF)} cat {shell_quote(target + '/manifest.json')}")
                 if old.returncode != 0:
                     continue  # Incomplete uploads are never retention candidates.
                 data = json.loads(old.stdout)
@@ -285,7 +262,7 @@ for job in jobs:
                 if job_type == "db" and (protected is None or name == protected):
                     continue
                 target = remote_root + "/" + name
-                r = run_cmd(f"rclone --config {sh_esc(RCLONE_CONF)} purge {sh_esc(target)}")
+                r = run_cmd(f"rclone --config {shell_quote(RCLONE_CONF)} purge {shell_quote(target)}")
                 if r.returncode != 0:
                     raise RuntimeError("Snapshot retention failed")
         local_ret = int(job.get("local_retention_days", 7))
@@ -324,6 +301,8 @@ for job in jobs:
         "size_bytes": size_bytes,
         "duration_s": int(time.time() - start_ts),
     }
+    if status == "ok":
+        result["snapshot_id"] = generation
     if error_msg:
         result["error"] = error_msg
     if manifest.get("lines"):
@@ -338,8 +317,7 @@ summary_text = f"Backup: {succeeded}/{total} succeeded"
 if failed > 0:
     summary_text += f", {failed} failed"
 
-_notify(
-    NOTIFY_FILE,
+_notify_args = dict(
     is_failure=failed > 0,
     is_success=succeeded > 0,
     summary_text=summary_text,
@@ -351,6 +329,12 @@ _notify(
     },
     username="OrbDen Backups",
 )
+
+_agent_conf = read_agent_conf(AGENT_CONF)
+if _agent_conf is None:
+    _notify(NOTIFY_FILE, **_notify_args)
+else:
+    _notify_channels(channels_from_conf(_agent_conf), **_notify_args)
 
 print(f"Backup done: {succeeded} succeeded, {failed} failed")
 sys.exit(1 if failed > 0 else 0)

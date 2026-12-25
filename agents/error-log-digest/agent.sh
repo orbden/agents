@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: error-log-digest
-# wcp-agent-version: 1.0.1
+# wcp-agent-version: 1.1.0
 # wcp-agent-description: Daily digest of grouped WordPress debug.log entries and Caddy 5xx responses across every site
 
 set -euo pipefail
@@ -16,30 +16,23 @@ exec 9>"$WCP_DIR/agents/error-log-digest.lock"
 flock -n 9 || exit 0
 
 python3 - << 'PYEOF'
-import glob, json, os, re, sys, time
+import functools, glob, json, os, re, sys, time
 
 WCP_DIR     = os.environ.get("WCP_DIR", "/root/.wcp")
 SITES_ROOT  = os.environ.get("SITES_ROOT", "/var/www")
 LOG_FILE    = os.path.join(WCP_DIR, "logs", "error-digest.log")
 NOTIFY_FILE = os.path.join(WCP_DIR, "notify.conf")
+AGENT_CONF  = os.path.join(WCP_DIR, "agents", "error-log-digest.conf")
 OFFSETS_FILE = os.path.join(WCP_DIR, "error-digest-offsets.json")
 
 MAX_MESSAGE_LEN = 120
 
 sys.path.insert(0, os.path.join(WCP_DIR, "agents"))
-from wcp_agent_lib import log_entry as _log_entry, notify as _notify, run, run_argv
+from wcp_agent_lib import make_logger, notify as _notify, notify_channels as _notify_channels, read_agent_conf, channels_from_conf, run_argv, run_cmd as _run_cmd, shell_quote
 
 
-def sh_esc(s):
-    return "'" + str(s).replace("'", "'\\''") + "'"
-
-
-def run_cmd(cmd, timeout=60):
-    return run(cmd, timeout=timeout)
-
-
-def log_entry(entry):
-    _log_entry(LOG_FILE, entry)
+run_cmd = functools.partial(_run_cmd, timeout=60)
+log_entry = make_logger(LOG_FILE)
 
 
 try:
@@ -94,7 +87,7 @@ containers_out = run_cmd("docker ps --format '{{.Names}}'").stdout
 containers = [c for c in containers_out.splitlines() if c.startswith("frankenphp")]
 
 for container in containers:
-    logfiles_out = run_cmd(f"docker exec {sh_esc(container)} sh -c 'ls /var/log/caddy/*.log 2>/dev/null'").stdout
+    logfiles_out = run_cmd(f"docker exec {shell_quote(container)} sh -c 'ls /var/log/caddy/*.log 2>/dev/null'").stdout
     for logfile in [l for l in logfiles_out.splitlines() if l.strip()]:
         key = f"caddy:{container}:{logfile}"
         prev_offset = offsets.get(key, 0)
@@ -146,8 +139,7 @@ top = group_list[:5]
 sites_hit = len(set(g["site"] for g in group_list))
 summary_text = f"Error digest: {total_errors} grouped error(s) across {sites_hit} site(s)"
 
-_notify(
-    NOTIFY_FILE,
+_notify_args = dict(
     is_failure=is_failure,
     is_success=not is_failure,
     summary_text=summary_text,
@@ -159,6 +151,12 @@ _notify(
     },
     username="OrbDen Error Digest",
 )
+# Own file first; the shared notify.conf only while that file does not exist.
+_agent_conf = read_agent_conf(AGENT_CONF)
+if _agent_conf is None:
+    _notify(NOTIFY_FILE, **_notify_args)
+else:
+    _notify_channels(channels_from_conf(_agent_conf), **_notify_args)
 
 print(f"Error digest: {total_errors} grouped error(s)")
 PYEOF

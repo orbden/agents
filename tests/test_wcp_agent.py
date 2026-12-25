@@ -189,14 +189,18 @@ class BuiltinLocks(unittest.TestCase):
 
 
 class FrozenLibrary(unittest.TestCase):
-    """lib/wcp_agent_lib.py is a compatibility layer: exactly the nine helpers
-    published agents import, nothing added (docs/agent-api.md section 7)."""
+    """lib/wcp_agent_lib.py is a compatibility layer: the nine helpers published
+    agents import, unchanged, plus the additive helpers the engine's own copy of
+    the file carries (docs/agent-api.md section 7). A name outside both sets
+    fails here, so adding one is a reviewed change to this test."""
 
     FROZEN = {"run", "run_argv", "shell_quote", "read_json", "write_json", "log_entry", "notify",
               "database_dump_command", "sql_digest"}
+    ADDED = {"COMPOSE_PROJECT", "compose_service_container", "make_logger", "run_cmd",
+             "read_agent_conf", "channels_from_conf", "notify_channels"}
 
     def test_the_library_has_only_the_published_helpers(self):
-        self.assertEqual(check_agents.library_names(), self.FROZEN)
+        self.assertEqual(check_agents.library_names(), self.FROZEN | self.ADDED)
 
     def test_phase_1_additions_are_gone(self):
         for name in ("list_sites", "engine_call", "emit_result", "write_heartbeat", "dry_run",
@@ -209,7 +213,7 @@ class FrozenLibrary(unittest.TestCase):
             self.assertEqual(wcp_agent.main(["api"]), 0)
         listed = {line.split("(")[0] for line in out.getvalue().splitlines()
                   if "(" in line and not line.startswith(" ")}
-        self.assertEqual(listed, self.FROZEN)
+        self.assertEqual(listed, self.FROZEN | (self.ADDED - {"COMPOSE_PROJECT"}))
 
 
 class StubEngine(unittest.TestCase):

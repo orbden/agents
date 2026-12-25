@@ -1,5 +1,5 @@
 name = "resource-alert"
-version = "1.0.1"
+version = "1.4.0"
 tier = "official"
 author = "OrbDen"
 script = "agent.sh"
