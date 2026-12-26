@@ -223,9 +223,15 @@ their own prologue; migrating them needs a version bump each).
   (`run`, `run_argv`, `shell_quote`, `read_json`, `write_json`, `log_entry`,
   `notify`, `database_dump_command`, `sql_digest`). They are **frozen**: never
   renamed or changed in a way an installed agent can notice.
-- **No new helper is added.** New shared behaviour is an `ops-engine agent`
-  subcommand. If Python wants a nicer call, it is at most a three-line wrapper
-  over the subcommand with no logic of its own.
+- **Additions are additive only.** The file is byte-identical to the engine's
+  compiled copy, so it also carries the helpers the engine's own agents use:
+  `make_logger`, `run_cmd`, `read_agent_conf`, `channels_from_conf`,
+  `notify_channels`, `compose_service_container` (and `COMPOSE_PROJECT`). They
+  never change an existing helper. An agent that imports one of them needs an
+  engine that ships that copy; `wcp_agent_lib` on the server is the engine's
+  file, not the agent's. Any further name is a deliberate, reviewed change that
+  also updates the pinned name sets in `tests/test_wcp_agent.py`. Prefer an
+  `ops-engine agent` subcommand over a new helper.
 - The phase 1 additions (`wcp_dir`, `dry_run`, `write_heartbeat`, `read_conf`,
   `list_sites`, `engine_call`, `engine_operations`, `emit_result`,
   `LIB_API_VERSION` 2) never reached a server and no published agent used
